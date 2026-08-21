@@ -1,0 +1,690 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+r"""
+本地版 V3：WF / AuftragsPSP -> Liefertermine Fahrgestelle gesamt.xlsx
+
+适合目录：C:\NewProjectSOP
+把以下三个文件放在同一文件夹后，直接运行：
+    python wf_update_liefertermine_local_v3.py
+
+默认读取：
+    export-Datentabelle_*.xlsx 中最新的文件
+    Liefertermine Fahrgestelle gesamt.xlsx
+
+默认输出：
+    Liefertermine Fahrgestelle gesamt_updated.xlsx
+
+V3 新增：
+1. Terminal 会输出每一条匹配到的 SOP 更新检查情况，无论前后 SOP 是否相同。
+2. 额外生成 Sheet: SOP_Changes，只记录 SOP 确实发生变化的项目。
+3. Terminal 会逐条输出新项目候选。
+4. 第二阶段 --apply-approved 时，Terminal 会逐条输出 ADD 项目是否添加成功。
+
+注意：SAP/CJ20N 信息无法从 Excel 自动取得，Artikelnummer、Hersteller、Winde 等字段仍需人工或 SAP 接口补充。
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import re
+import shutil
+import sys
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Tuple
+
+from openpyxl import load_workbook
+from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+from openpyxl.utils import get_column_letter
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+DEFAULT_WF_PATTERN = "export-Datentabelle_*.xlsx"
+DEFAULT_GESAMT_FILE = "Liefertermine Fahrgestelle gesamt.xlsx"
+DEFAULT_OUTPUT_FILE = "Liefertermine Fahrgestelle gesamt_updated.xlsx"
+
+WF_MAIN_SHEET = "AuftragsPSP"
+REVIEW_SHEET = "Review_NewProjects"
+LOG_SHEET = "Automation_Log"
+SOP_CHANGES_SHEET = "SOP_Changes"
+
+TARGET_SHEETS = [
+    "Liefertermine Fgst.",
+    "München",
+    "Koblenz BAAINBw",
+    "69xLF10 BaWü",
+]
+
+# ---------------------------------------------------------------------------
+# 基础工具
+# ---------------------------------------------------------------------------
+
+def msg(text: str) -> None:
+    print(f"[{dt.datetime.now().strftime('%H:%M:%S')}] {text}", flush=True)
+
+
+def to_text(value: Any) -> str:
+    if value is None:
+        return ""
+    text = str(value).replace("\xa0", " ").strip()
+    return re.sub(r"\s+", " ", text)
+
+
+def norm_header(value: Any) -> str:
+    text = to_text(value).lower().replace("\n", " ").replace("_", " ").replace("-", " ")
+    text = re.sub(r"[^0-9a-zäöüß ]+", "", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def clean_order(value: Any) -> str:
+    """提取 6 开头的 Auftrag，例如 6591234。"""
+    text = to_text(value)
+    if not text:
+        return ""
+    m = re.search(r"(?<!\d)(6\d{5,7})(?!\d)", text)
+    if m:
+        return m.group(1)
+    digits = re.sub(r"\D", "", text)
+    if 6 <= len(digits) <= 8 and digits.startswith("6"):
+        return digits
+    return ""
+
+
+def psp_tokens(value: Any) -> List[str]:
+    text = to_text(value)
+    if not text:
+        return []
+    return re.findall(r"\d{2}-\d{2}-\d{4,6}(?:-\d{1,2})?", text)
+
+
+def normalize_project_key(value: Any) -> str:
+    """
+    PSP/Projektdefinition 规范化。
+    - 00-25-0012-05 -> 00-25-0012
+    - 00-25-0012-0  -> 00-25-0012
+    - 00-25-001202  保持完整 key，不缩短
+    """
+    toks = psp_tokens(value)
+    if not toks:
+        return ""
+    tok = toks[0]
+    tok = re.sub(r"-(?:0|\d{2})$", "", tok)
+    return tok
+
+
+def base10_project_key(value: Any) -> str:
+    key = normalize_project_key(value)
+    if re.match(r"^\d{2}-\d{2}-\d{6}$", key):
+        return key[:10]
+    return key
+
+
+def psp_compare_keys(value: Any) -> set[str]:
+    keys: set[str] = set()
+    for tok in psp_tokens(value):
+        k = normalize_project_key(tok)
+        if k:
+            keys.add(k)
+            keys.add(base10_project_key(k))
+    return keys
+
+
+def find_header_row(ws, required_any: Iterable[str], max_rows: int = 30) -> int:
+    required = [x.lower() for x in required_any]
+    for r in range(1, min(ws.max_row, max_rows) + 1):
+        row_headers = [norm_header(ws.cell(r, c).value) for c in range(1, ws.max_column + 1)]
+        joined = " | ".join(row_headers)
+        if any(req in joined for req in required):
+            return r
+    return 1
+
+
+def header_map(ws, header_row: int = 1) -> Dict[str, int]:
+    return {
+        norm_header(ws.cell(header_row, c).value): c
+        for c in range(1, ws.max_column + 1)
+        if to_text(ws.cell(header_row, c).value)
+    }
+
+
+def find_col(headers: Dict[str, int], candidates: Iterable[str], contains: bool = False) -> Optional[int]:
+    cands = [norm_header(c) for c in candidates]
+    for key, col in headers.items():
+        for cand in cands:
+            if (contains and cand in key) or (not contains and cand == key):
+                return col
+    return None
+
+
+def find_sop_col(headers: Dict[str, int]) -> Optional[int]:
+    # 总表可能有多个 SOP 历史列，取最右侧那一个作为最新列。
+    cols = [col for key, col in headers.items() if key.startswith("sop") or " sop " in f" {key} "]
+    return max(cols) if cols else None
+
+
+def short_cell(value: Any, limit: int = 80) -> str:
+    text = to_text(value)
+    if len(text) > limit:
+        return text[:limit - 3] + "..."
+    return text
+
+# ---------------------------------------------------------------------------
+# 文件定位与备份
+# ---------------------------------------------------------------------------
+
+def resolve_wf_path(value: Optional[str]) -> Path:
+    if value:
+        p = Path(value)
+        files = [x for x in p.glob(DEFAULT_WF_PATTERN) if not x.name.startswith("~$")] if p.is_dir() else [p]
+    else:
+        files = [x for x in SCRIPT_DIR.glob(DEFAULT_WF_PATTERN) if not x.name.startswith("~$")]
+    if not files:
+        raise FileNotFoundError(f"没有找到 WF 文件：{SCRIPT_DIR / DEFAULT_WF_PATTERN}")
+    return max(files, key=lambda x: x.stat().st_mtime)
+
+
+def resolve_gesamt_path(value: Optional[str]) -> Path:
+    if value:
+        p = Path(value)
+        return p / DEFAULT_GESAMT_FILE if p.is_dir() else p
+    return SCRIPT_DIR / DEFAULT_GESAMT_FILE
+
+
+def resolve_output_path(value: Optional[str]) -> Path:
+    return Path(value) if value else SCRIPT_DIR / DEFAULT_OUTPUT_FILE
+
+
+def backup_file(path: Path) -> Path:
+    if not path.exists():
+        raise FileNotFoundError(str(path))
+    backup_dir = path.parent / "backup"
+    backup_dir.mkdir(exist_ok=True)
+    stamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+    dst = backup_dir / f"{path.stem}_backup_{stamp}{path.suffix}"
+    shutil.copy2(path, dst)
+    return dst
+
+# ---------------------------------------------------------------------------
+# 读取 WF
+# ---------------------------------------------------------------------------
+
+def read_wf_records(wf_path: Path) -> List[Dict[str, Any]]:
+    """快速读取 WF 的 AuftragsPSP。
+
+    关键优化：
+    - openpyxl read_only 模式下不要在循环里大量使用 ws.cell(row, col)，否则会非常慢。
+    - 使用 ws.iter_rows(values_only=True) 一次流式读取，速度会快很多。
+    """
+    msg(f"读取 WF: {wf_path}")
+    msg("正在打开 WF 工作簿，若文件来自网络/OneDrive，可能需要几十秒...")
+    wb = load_workbook(wf_path, data_only=True, read_only=True, keep_links=False)
+    msg("WF 工作簿已打开")
+
+    if WF_MAIN_SHEET not in wb.sheetnames:
+        raise ValueError(f"找不到 Sheet: {WF_MAIN_SHEET}; 当前 Sheet: {wb.sheetnames}")
+    ws = wb[WF_MAIN_SHEET]
+
+    # 先用流式方式读取前 30 行，找到表头行。
+    rows_iter = ws.iter_rows(values_only=True)
+    cached_rows = []
+    header_values = None
+    header_row_num = None
+    required = ["projektdefinition", "psp"]
+    for idx, row in enumerate(rows_iter, start=1):
+        cached_rows.append(row)
+        normalized = [norm_header(v) for v in row]
+        joined = " | ".join(normalized)
+        if any(req in joined for req in required):
+            header_values = row
+            header_row_num = idx
+            break
+        if idx >= 30:
+            break
+
+    if header_values is None or header_row_num is None:
+        wb.close()
+        raise ValueError("WF 中没有找到 AuftragsPSP 的表头行。")
+
+    hm = {norm_header(v): i for i, v in enumerate(header_values) if to_text(v)}
+    msg(f"WF 表头行: {header_row_num}")
+
+    def idx_col(candidates: Iterable[str], contains: bool = False) -> Optional[int]:
+        cands = [norm_header(c) for c in candidates]
+        for key, idx in hm.items():
+            for cand in cands:
+                if (contains and cand in key) or (not contains and cand == key):
+                    return idx
+        return None
+
+    col_proj = idx_col(["projektdefinition"])
+    col_psp = idx_col(["psp element prod", "psp element", "psp red"])
+    col_name = idx_col(["kunde", "suchbegriff"])
+    col_sop = idx_col(["sop"])
+    col_order = idx_col(["auftrag"])
+    col_typ = idx_col(["fzg typ"])
+    col_fremd = idx_col(["fremdfertigung"])
+
+    missing = [name for name, col in [
+        ("Projektdefinition", col_proj),
+        ("PSP", col_psp),
+        ("Kunde/Suchbegriff", col_name),
+        ("SOP", col_sop),
+    ] if col is None]
+    if missing:
+        wb.close()
+        raise ValueError(f"WF 缺少列: {missing}; header row={header_row_num}; headers={list(hm.keys())[:40]}")
+
+    records: List[Dict[str, Any]] = []
+
+    # 继续读取表头后的所有行。rows_iter 已经停在表头行之后。
+    for excel_row, row in enumerate(rows_iter, start=header_row_num + 1):
+        if excel_row % 500 == 0:
+            msg(f"WF 读取进度: 第 {excel_row} 行，已识别 {len(records)} 条有效记录")
+
+        def get(idx: Optional[int]) -> Any:
+            if idx is None or idx >= len(row):
+                return ""
+            return row[idx]
+
+        proj = to_text(get(col_proj))
+        psp = to_text(get(col_psp))
+        name = to_text(get(col_name))
+        sop = get(col_sop)
+        order_raw = get(col_order)
+        fzg_typ = to_text(get(col_typ))
+        fremd = to_text(get(col_fremd))
+
+        if not proj and not psp and not name:
+            continue
+        if not name or name.lower() in {"kein projekt", "nan", "none"}:
+            continue
+        if "kein projekt" in (proj + " " + psp + " " + name).lower():
+            continue
+
+        key = normalize_project_key(proj or psp)
+        if not key:
+            continue
+        order = clean_order(order_raw) or clean_order(name)
+        records.append({
+            "project_key": key,
+            "project_base10": base10_project_key(key),
+            "projektdefinition": proj,
+            "psp": psp,
+            "suchbegriff": name,
+            "auftrag": order,
+            "sop": sop,
+            "fzg_typ": fzg_typ,
+            "fremdfertigung": fremd,
+            "wf_row": excel_row,
+        })
+
+    wb.close()
+    msg(f"WF 有效记录: {len(records)}")
+    return records
+
+def build_sop_maps(records: List[Dict[str, Any]]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    exact: Dict[str, Any] = {}
+    fallback: Dict[str, Any] = {}
+    for rec in records:
+        sop = rec.get("sop")
+        if sop in (None, ""):
+            continue
+        key = rec["project_key"]
+        exact[key] = sop
+        fallback.setdefault(rec["project_base10"], sop)
+    return exact, fallback
+
+# ---------------------------------------------------------------------------
+# 总表处理
+# ---------------------------------------------------------------------------
+
+def collect_existing_keys(wb) -> Tuple[set[str], set[str]]:
+    existing_psp: set[str] = set()
+    existing_orders: set[str] = set()
+    for sheet in TARGET_SHEETS:
+        if sheet not in wb.sheetnames:
+            msg(f"跳过不存在的 Sheet: {sheet}")
+            continue
+        ws = wb[sheet]
+        hm = header_map(ws, 1)
+        col_psp = find_col(hm, ["psp element", "pspelement", "projekt"], contains=True)
+        col_order = find_col(hm, ["auftragsnr", "auftragsnummer", "auftrag"], contains=True)
+        for r in range(2, ws.max_row + 1):
+            if col_psp:
+                existing_psp.update(psp_compare_keys(ws.cell(r, col_psp).value))
+            if col_order:
+                order = clean_order(ws.cell(r, col_order).value)
+                if order:
+                    existing_orders.add(order)
+        msg(f"已扫描查重 Sheet: {sheet}")
+    return existing_psp, existing_orders
+
+
+def ensure_fresh_sheet(wb, name: str):
+    if name in wb.sheetnames:
+        ws = wb[name]
+        ws.delete_rows(1, ws.max_row)
+    else:
+        ws = wb.create_sheet(name)
+    return ws
+
+
+def style_header_sheet(ws, widths: List[int]) -> None:
+    header_fill = PatternFill("solid", fgColor="1F4E78")
+    thin_gray = Side(style="thin", color="D9E1F2")
+    for cell in ws[1]:
+        cell.fill = header_fill
+        cell.font = Font(color="FFFFFF", bold=True)
+        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+    for row in ws.iter_rows(min_row=1, max_row=ws.max_row, max_col=ws.max_column):
+        for cell in row:
+            cell.border = Border(bottom=thin_gray)
+            cell.alignment = Alignment(vertical="top", wrap_text=True)
+    for idx, width in enumerate(widths, start=1):
+        ws.column_dimensions[get_column_letter(idx)].width = width
+    ws.freeze_panes = "A2"
+    ws.auto_filter.ref = ws.dimensions
+
+
+def write_review_sheet(wb, new_records: List[Dict[str, Any]]) -> None:
+    ws = ensure_fresh_sheet(wb, REVIEW_SHEET)
+    ws.append([
+        "Action ADD/NO", "Projektdefinition", "PSP_Element", "Auftrag", "Suchbegriff",
+        "SOP", "Fzg-Typ", "Fremdfertigung", "WF_Row", "Matched?", "Hinweis"
+    ])
+    for idx, rec in enumerate(new_records, 1):
+        ws.append([
+            "", rec["projektdefinition"], rec["psp"], rec["auftrag"], rec["suchbegriff"],
+            rec["sop"], rec["fzg_typ"], rec["fremdfertigung"], rec["wf_row"], "NEU", "Bitte mit Vivian prüfen"
+        ])
+        msg(
+            f"新项目候选 {idx}: Projekt={rec['projektdefinition']} | PSP={rec['psp']} | "
+            f"Auftrag={rec['auftrag']} | SOP={short_cell(rec['sop'])} | {short_cell(rec['suchbegriff'])}"
+        )
+
+    style_header_sheet(ws, [14, 18, 18, 16, 46, 14, 14, 18, 12, 12, 30])
+    review_fill = PatternFill("solid", fgColor="FCE4D6")
+    for row in range(2, ws.max_row + 1):
+        ws.cell(row, 1).fill = review_fill
+
+
+def write_sop_changes_sheet(wb, sop_changes: List[Dict[str, Any]]) -> None:
+    ws = ensure_fresh_sheet(wb, SOP_CHANGES_SHEET)
+    ws.append([
+        "Sheet", "Excel Row", "Matched Key", "PSP/Projekt", "Suchbegriff", "Auftrag",
+        "Alter SOP", "Neuer SOP", "Status"
+    ])
+    for ch in sop_changes:
+        ws.append([
+            ch["sheet"], ch["row"], ch["matched_key"], ch["psp"], ch["suchbegriff"], ch["auftrag"],
+            ch["old_sop"], ch["new_sop"], ch["status"]
+        ])
+    style_header_sheet(ws, [22, 10, 16, 18, 46, 16, 20, 20, 14])
+
+
+def update_sop_in_targets(wb, exact_sop: Dict[str, Any], fallback_sop: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], int]:
+    changed_rows: List[Dict[str, Any]] = []
+    matched_count = 0
+
+    for sheet in TARGET_SHEETS:
+        if sheet not in wb.sheetnames:
+            continue
+        ws = wb[sheet]
+        hm = header_map(ws, 1)
+        col_psp = find_col(hm, ["psp element", "pspelement", "projekt"], contains=True)
+        col_sop = find_sop_col(hm)
+        col_such = find_col(hm, ["suchbegriff"], contains=True)
+        col_auftrag = find_col(hm, ["auftragsnr", "auftragsnummer", "auftrag"], contains=True)
+        if not col_psp or not col_sop:
+            msg(f"SOP 更新跳过 {sheet}: 找不到 PSP 或 SOP 列")
+            continue
+
+        msg(f"开始检查 SOP Sheet: {sheet}")
+        for r in range(2, ws.max_row + 1):
+            psp_value = ws.cell(r, col_psp).value
+            keys = list(psp_compare_keys(psp_value))
+            if not keys:
+                continue
+
+            new_sop = None
+            matched = ""
+            for k in sorted(keys, key=len, reverse=True):
+                if k in exact_sop:
+                    new_sop = exact_sop[k]
+                    matched = k
+                    break
+            if new_sop is None:
+                for k in keys:
+                    b = base10_project_key(k)
+                    if b in fallback_sop:
+                        new_sop = fallback_sop[b]
+                        matched = b
+                        break
+            if new_sop is None:
+                continue
+
+            old_sop = ws.cell(r, col_sop).value
+            same = to_text(old_sop) == to_text(new_sop)
+            status = "UNCHANGED" if same else "CHANGED"
+            matched_count += 1
+
+            such = ws.cell(r, col_such).value if col_such else ""
+            auftrag = ws.cell(r, col_auftrag).value if col_auftrag else ""
+
+            msg(
+                f"SOP {status}: {sheet} Zeile {r} | Key={matched} | PSP={short_cell(psp_value, 30)} | "
+                f"Alt={short_cell(old_sop, 25)} | Neu={short_cell(new_sop, 25)} | {short_cell(such, 60)}"
+            )
+
+            if not same:
+                ws.cell(r, col_sop).value = new_sop
+                changed_rows.append({
+                    "sheet": sheet,
+                    "row": r,
+                    "matched_key": matched,
+                    "psp": psp_value,
+                    "suchbegriff": such,
+                    "auftrag": auftrag,
+                    "old_sop": old_sop,
+                    "new_sop": new_sop,
+                    "status": status,
+                })
+        msg(f"完成 SOP Sheet: {sheet}")
+    return changed_rows, matched_count
+
+
+def write_log(wb, wf_path: Path, gesamt_path: Path, backups: List[Path], new_count: int, sop_changed_count: int, sop_matched_count: int, added: int) -> None:
+    ws = ensure_fresh_sheet(wb, LOG_SHEET)
+    rows = [
+        ["Zeitpunkt", dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")],
+        ["WF-Datei", str(wf_path)],
+        ["Gesamt-Datei", str(gesamt_path)],
+    ]
+    for idx, b in enumerate(backups, 1):
+        rows.append([f"Backup {idx}", str(b)])
+    rows.extend([
+        ["Neue Kandidaten", new_count],
+        ["SOP matched/geprueft", sop_matched_count],
+        ["SOP wirklich geaendert", sop_changed_count],
+        ["Hinzugefuegte ADD-Projekte", added],
+        ["SOP Change Sheet", SOP_CHANGES_SHEET],
+    ])
+    for row in rows:
+        ws.append(row)
+    for col in range(1, 4):
+        ws.column_dimensions[get_column_letter(col)].width = 34
+
+
+def prepare_review_and_update_sop(wf_path: Path, gesamt_path: Path, out_path: Path) -> Path:
+    msg("开始第一阶段：生成 Review_NewProjects + 更新 SOP")
+    if out_path.exists() and out_path.resolve() == gesamt_path.resolve():
+        raise ValueError("输出文件不能直接覆盖原始总表。请使用不同的 --out 文件名。")
+
+    wf_backup = backup_file(wf_path)
+    gesamt_backup = backup_file(gesamt_path)
+    msg(f"已备份 WF: {wf_backup}")
+    msg(f"已备份总表: {gesamt_backup}")
+
+    records = read_wf_records(wf_path)
+    exact_sop, fallback_sop = build_sop_maps(records)
+
+    msg(f"打开总表: {gesamt_path}")
+    wb = load_workbook(gesamt_path)
+    existing_psp, existing_orders = collect_existing_keys(wb)
+    msg(f"总表已有 PSP/Projekt keys: {len(existing_psp)}, Auftragsnummer: {len(existing_orders)}")
+
+    new_records: List[Dict[str, Any]] = []
+    seen: set[Tuple[str, str]] = set()
+    msg("开始筛选新项目候选")
+    for rec in records:
+        keys = {rec["project_key"], rec["project_base10"]} | psp_compare_keys(rec["psp"])
+        order = rec.get("auftrag", "")
+        exists_by_psp = bool(keys & existing_psp)
+        exists_by_order = bool(order and order in existing_orders)
+        dupe_key = (rec["project_key"], order)
+        if not exists_by_psp and not exists_by_order and dupe_key not in seen:
+            new_records.append(rec)
+            seen.add(dupe_key)
+
+    write_review_sheet(wb, new_records)
+    msg(f"新项目候选已写入 {REVIEW_SHEET}: {len(new_records)} 条")
+
+    sop_changes, sop_matched_count = update_sop_in_targets(wb, exact_sop, fallback_sop)
+    write_sop_changes_sheet(wb, sop_changes)
+    msg(f"SOP 匹配检查数量: {sop_matched_count}")
+    msg(f"SOP 实际修改数量: {len(sop_changes)}，已写入 Sheet: {SOP_CHANGES_SHEET}")
+
+    write_log(wb, wf_path, gesamt_path, [wf_backup, gesamt_backup], len(new_records), len(sop_changes), sop_matched_count, 0)
+
+    msg(f"保存输出文件，可能需要几分钟: {out_path}")
+    wb.save(out_path)
+    wb.close()
+    msg("第一阶段完成")
+    return out_path
+
+# ---------------------------------------------------------------------------
+# 第二阶段：ADD 项目追加入总表
+# ---------------------------------------------------------------------------
+
+def apply_approved(gesamt_path: Path, out_path: Path, target_sheet: str = "Liefertermine Fgst.") -> Path:
+    msg("开始第二阶段：应用 ADD 项目")
+    if out_path.exists() and out_path.resolve() == gesamt_path.resolve():
+        raise ValueError("输出文件不能直接覆盖输入文件。请使用不同的 --out 文件名。")
+
+    backup = backup_file(gesamt_path)
+    msg(f"已备份输入总表: {backup}")
+
+    wb = load_workbook(gesamt_path)
+    if REVIEW_SHEET not in wb.sheetnames:
+        raise ValueError(f"找不到 {REVIEW_SHEET}。请先运行第一阶段并在该 Sheet 中填写 ADD/NO。")
+    if target_sheet not in wb.sheetnames:
+        raise ValueError(f"找不到目标 Sheet: {target_sheet}")
+
+    ws_review = wb[REVIEW_SHEET]
+    ws_target = wb[target_sheet]
+    review_cols = {to_text(ws_review.cell(1, c).value): c for c in range(1, ws_review.max_column + 1)}
+    required = ["Action ADD/NO", "Projektdefinition", "PSP_Element", "Auftrag", "Suchbegriff", "SOP"]
+    missing = [x for x in required if x not in review_cols]
+    if missing:
+        raise ValueError(f"{REVIEW_SHEET} 缺少列: {missing}")
+
+    hm_target = header_map(ws_target, 1)
+    tgt_psp = find_col(hm_target, ["psp element", "pspelement", "projekt"], contains=True)
+    tgt_such = find_col(hm_target, ["suchbegriff"], contains=True)
+    tgt_auftrag = find_col(hm_target, ["auftragsnr", "auftragsnummer", "auftrag"], contains=True)
+    tgt_sop = find_sop_col(hm_target)
+    if not tgt_psp or not tgt_such:
+        raise ValueError(f"目标 Sheet {target_sheet} 找不到 PSP/Projekt 或 Suchbegriff 列")
+
+    added = 0
+    skipped = 0
+    msg("开始读取 Review_NewProjects 中的 ADD/NO")
+    for r in range(2, ws_review.max_row + 1):
+        action = to_text(ws_review.cell(r, review_cols["Action ADD/NO"]).value).upper()
+        proj = ws_review.cell(r, review_cols["Projektdefinition"]).value
+        psp = ws_review.cell(r, review_cols["PSP_Element"]).value
+        such = ws_review.cell(r, review_cols["Suchbegriff"]).value
+        auftrag = ws_review.cell(r, review_cols["Auftrag"]).value
+        sop = ws_review.cell(r, review_cols["SOP"]).value
+
+        if action != "ADD":
+            if action:
+                skipped += 1
+                msg(f"跳过项目 Row {r}: Action={action} | Projekt={proj} | {short_cell(such, 60)}")
+            continue
+
+        try:
+            next_row = ws_target.max_row + 1
+            prev_row = max(2, next_row - 1)
+            for c in range(1, ws_target.max_column + 1):
+                src = ws_target.cell(prev_row, c)
+                dst = ws_target.cell(next_row, c)
+                if src.has_style:
+                    dst._style = src._style.copy()
+                dst.number_format = src.number_format
+                dst.alignment = src.alignment.copy()
+
+            ws_target.cell(next_row, tgt_psp).value = proj or psp
+            ws_target.cell(next_row, tgt_such).value = such
+            if tgt_auftrag:
+                ws_target.cell(next_row, tgt_auftrag).value = auftrag
+            if tgt_sop:
+                ws_target.cell(next_row, tgt_sop).value = sop
+            added += 1
+            msg(
+                f"ADD 成功: Review Row {r} -> {target_sheet} Zeile {next_row} | "
+                f"Projekt={proj or psp} | Auftrag={auftrag} | SOP={short_cell(sop)} | {short_cell(such, 60)}"
+            )
+        except Exception as exc:
+            msg(f"ADD 失败: Review Row {r} | Projekt={proj or psp} | 原因: {exc}")
+            raise
+
+    if LOG_SHEET in wb.sheetnames:
+        ws_log = wb[LOG_SHEET]
+    else:
+        ws_log = wb.create_sheet(LOG_SHEET)
+    ws_log.append([])
+    ws_log.append(["Apply ADD Zeitpunkt", dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")])
+    ws_log.append(["Hinzugefuegte ADD-Projekte", added])
+    ws_log.append(["Uebersprungene Nicht-ADD", skipped])
+    ws_log.append(["Ziel-Sheet", target_sheet])
+
+    msg(f"ADD 项目已追加: {added} 条；跳过非 ADD: {skipped} 条")
+    msg(f"保存输出文件，可能需要几分钟: {out_path}")
+    wb.save(out_path)
+    wb.close()
+    msg("第二阶段完成")
+    return out_path
+
+# ---------------------------------------------------------------------------
+# 命令行入口
+# ---------------------------------------------------------------------------
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="本地更新 Liefertermine Fahrgestelle gesamt.xlsx")
+    parser.add_argument("--wf", default=None, help="WF 文件或文件夹。默认使用脚本目录中最新 export-Datentabelle_*.xlsx")
+    parser.add_argument("--gesamt", default=None, help="总表文件或文件夹。默认使用脚本目录中的 Liefertermine Fahrgestelle gesamt.xlsx")
+    parser.add_argument("--out", default=None, help="输出文件。默认 Liefertermine Fahrgestelle gesamt_updated.xlsx")
+    parser.add_argument("--apply-approved", action="store_true", help="第二阶段：把 Review_NewProjects 中 ADD 的项目追加进目标 Sheet")
+    parser.add_argument("--target-sheet", default="Liefertermine Fgst.", help="ADD 项目的目标 Sheet，默认 Liefertermine Fgst.")
+    args = parser.parse_args()
+
+    try:
+        gesamt = resolve_gesamt_path(args.gesamt)
+        out = resolve_output_path(args.out)
+        msg(f"脚本目录: {SCRIPT_DIR}")
+        if args.apply_approved:
+            result = apply_approved(gesamt, out, args.target_sheet)
+        else:
+            wf = resolve_wf_path(args.wf)
+            result = prepare_review_and_update_sop(wf, gesamt, out)
+        msg(f"完成。输出文件: {result}")
+        return 0
+    except Exception as exc:
+        print("\n程序出错：", file=sys.stderr)
+        print(str(exc), file=sys.stderr)
+        print("\n建议检查：文件是否关闭、文件名是否正确、是否有写入权限。", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,13 @@
+# 忽略所有文件
+*
+
+# 保留目录
+!*/
+
+# 保留 Python 文件
+!*.py
+
+# 保留常用项目文件
+!.gitignore
+!README.md
+!requirements.txt
