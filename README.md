@@ -1,6 +1,24 @@
-# WF SOP update for Liefertermine Fahrgestelle
+<p align="center">
+  <img src="assets/logo.png" alt="WF SOP update for Liefertermine Fahrgestelle" width="128" />
+</p>
 
-Internal Windows-oriented tool that copies SOP dates from a WF Excel export into `Liefertermine Fahrgestelle gesamt.xlsx` without calling SAP.
+<h1 align="center">WF SOP update for Liefertermine Fahrgestelle</h1>
+
+<p align="center">Internal Windows-oriented tool that copies SOP dates from a WF Excel export into `Liefertermine Fahrgestelle gesamt.xlsx` without calling SAP.</p>
+
+<p align="center">
+  <a href="#readme-en"><img alt="English" src="https://img.shields.io/badge/English-EN-0F766E?style=for-the-badge" /></a>
+  <a href="#readme-de"><img alt="Deutsch" src="https://img.shields.io/badge/Deutsch-DE-0F766E?style=for-the-badge" /></a>
+  <a href="#readme-zh"><img alt="中文" src="https://img.shields.io/badge/%E4%B8%AD%E6%96%87-ZH-0F766E?style=for-the-badge" /></a>
+</p>
+
+<p align="center">
+  <img alt="Python" src="https://img.shields.io/badge/Python-3-3776AB?style=flat-square&logo=python&logoColor=white" />
+  <img alt="version" src="https://img.shields.io/badge/version-v13-0F172A?style=flat-square" />
+  <img alt="status" src="https://img.shields.io/badge/status-internal-B45309?style=flat-square" />
+</p>
+
+<a id="readme-en"></a>
 
 ## English
 
@@ -76,6 +94,8 @@ Optional: `--wf`, `--gesamt`, `--out`, `--target-sheet` (default `Liefertermine 
 - Terminal lines can show PSP, order, and SOP values. Do not forward a full console log to people who are not allowed to see those workbooks.
 - This repository has no `LICENSE` file.
 
+<a id="readme-de"></a>
+
 ## Deutsch
 
 ### Überblick
@@ -149,6 +169,8 @@ Optional: `--wf`, `--gesamt`, `--out`, `--target-sheet` (Standard `Liefertermine
 - Sicherungen enthalten dieselben Geschäftsdaten wie die Quellen. Nur auf freigegebenem Speicher ablegen.
 - Die Konsole kann PSP, Auftrag und SOP zeigen. Das vollständige Protokoll nicht an Unberechtigte weitergeben.
 - Eine `LICENSE`-Datei ist nicht vorhanden.
+
+<a id="readme-zh"></a>
 
 ## 中文
 
